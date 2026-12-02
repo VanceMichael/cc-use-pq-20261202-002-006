@@ -10,10 +10,12 @@ import {authorities,availableForRelease} from '../plant/lots.js';
 import type {Lot} from '../plant/lots.js';
 import {clearanceSummary} from '../plant/clearance.js';
 import {lotDeviations} from '../plant/deviations.js';
-import {dispatchView,stock} from './dispatch.js';
+import {dispatchView,lotDistribution,stock} from './dispatch.js';
 import type {Dispatch} from './dispatch.js';
 import {activeHolds} from './holds.js';
 import {recallsFor} from './recallScope.js';
+import {chainCustodians,legsVisibleTo} from './chain.js';
+import type {Forwarding,LegReturn} from './forwarding.js';
 
 function qualification(view:View,lot:Lot,at:Instant) {
   try {
@@ -53,7 +55,23 @@ export function caseDesk(view:View,actor:Actor,at:Instant) {
         const inventory=stock(view,lot);
         return {lot:lot.id,revision:lot.revision,inventory:{...inventory,shippable:reason?0:inventory.shippable},reason};
       });
-    return {pendingReceipts:pending,ownStock};
+    // 配送中心视角：待签收/待处理的转发段，以及本中心实际掌握的批次库存。
+    const outgoing=view.all<Forwarding>('forwarding').filter(row=>row.center===actor.org);
+    const incoming=view.all<Forwarding>('forwarding').filter(row=>row.destination===actor.org);
+    const centerLots=[...new Set(view.all<Dispatch>('dispatch')
+      .filter(row=>row.destination===actor.org&&row.state==='signed')
+      .flatMap(row=>row.lines.map(line=>line.lot)))]
+      .map(lotId=>{
+        const lot=view.require<Lot>('lot',lotId);
+        const chain=lotDistribution(view,lotId);
+        const onHand=chain.centerStock.find(row=>row.center===actor.org)?.onHand??0;
+        return {lot:lotId,revision:lot.revision,onHand,
+          stopSale:recallsFor(view,lot).length>0,pendingShorts:chain.pendingShorts
+            .filter(row=>row.custodian===actor.org)};
+      })
+      .filter(row=>row.onHand>0||row.pendingShorts.length>0);
+    return {pendingReceipts:pending,ownStock,
+      forwarding:{outgoing,incoming,inventory:centerLots}};
   }
   const side=actor.role==='brand'?'brand':'plant';
   return view.all<Lot>('lot').filter(lot=>lot[side]===actor.org&&lot.disposition==='open')
@@ -66,6 +84,31 @@ export function caseDesk(view:View,actor:Actor,at:Instant) {
         result.lastResult==='pending'?'submit-inspection':!result.packaging.length?'check-packaging':'brand-review';
       return {lot:lot.id,revision:lot.revision,producedAt:lot.producedAt,next,reason};
     }).sort((a,b)=>a.producedAt.localeCompare(b.producedAt)||a.lot.localeCompare(b.lot));
+}
+
+/**
+ * 按原厂批次查看各运输段保管事实。品牌方/工厂看全链；
+ * 门店和中心只能看到自己作为发货方或接收方的运输段，看不到其他门店的收货记录。
+ */
+export function chainLot(view:View,actor:Actor,lotId:string) {
+  role(actor,'brand','plant','warehouse');
+  const lot=view.require<Lot>('lot',lotId);
+  if(actor.role==='warehouse') {
+    if(!chainCustodians(view,lotId).includes(actor.org)) {
+      fail('not_found','记录不存在',404);
+    }
+    const visible=new Set(legsVisibleTo(view,lotId,actor.org).map(leg=>leg.leg));
+    const full=lotDistribution(view,lotId);
+    return {
+      lot:lotId,
+      legs:full.legs.filter(leg=>visible.has(leg.leg)),
+      custodians:full.custodians.filter(bucket=>bucket.org===actor.org),
+      centerStock:full.centerStock.filter(row=>row.center===actor.org),
+      pendingShorts:full.pendingShorts.filter(row=>row.custodian===actor.org),
+    };
+  }
+  member(actor,...agreementParties(lot));
+  return lotDistribution(view,lotId);
 }
 
 export function traceLot(view:View,actor:Actor,lotId:string,at:Instant) {
@@ -97,13 +140,19 @@ interface ActivityBucket {
   received: number;
   short: number;
   refused: number;
+  forwarded: number;
+  shopReceived: number;
+  shopRefused: number;
+  shopShort: number;
+  returned: number;
 }
 
 function dayBucket(buckets:Map<string,ActivityBucket>,when:Instant) {
   const day=when.slice(0,10);
   let bucket=buckets.get(day);
   if(!bucket){
-    bucket={day,fabricated:0,released:0,rejected:0,dispatched:0,received:0,short:0,refused:0};
+    bucket={day,fabricated:0,released:0,rejected:0,dispatched:0,received:0,short:0,refused:0,
+      forwarded:0,shopReceived:0,shopRefused:0,shopShort:0,returned:0};
     buckets.set(day,bucket);
   }
   return bucket;
@@ -137,6 +186,31 @@ export function activity(view:View,actor:Actor,from:unknown,until:unknown) {
         bucket.short+=line.short;
         bucket.refused+=line.refused;
       }
+    }
+  }
+  // 转发段（中心→门店）单列统计，不与首段数量相加，避免追溯里把同一实物算两份。
+  const brandLots=new Set(view.all<Lot>('lot').filter(row=>row[side]===actor.org).map(row=>row.id));
+  for(const forwarding of view.all<Forwarding>('forwarding').filter(row=>row.state!=='cancelled')){
+    const touches=forwarding.lines.some(line=>brandLots.has(line.lot));
+    if(actor.role==='plant' && !touches){
+      continue;
+    }
+    if(during(forwarding.sealedAt)){
+      dayBucket(buckets,forwarding.sealedAt).forwarded+=
+        forwarding.lines.reduce((n,l)=>n+l.qty,0);
+    }
+    if(forwarding.arrival && during(forwarding.arrival.signedAt)){
+      const bucket=dayBucket(buckets,forwarding.arrival.signedAt);
+      for(const line of forwarding.arrival.lines){
+        bucket.shopReceived+=line.received;
+        bucket.shopShort+=line.short;
+        bucket.shopRefused+=line.refused;
+      }
+    }
+  }
+  for(const legReturn of view.all<LegReturn>('legReturn')){
+    if(brandLots.has(legReturn.lot) && during(legReturn.returnedAt)){
+      dayBucket(buckets,legReturn.returnedAt).returned+=legReturn.units;
     }
   }
   return {interval,clock:'UTC',buckets:[...buckets.values()].sort((a,b)=>a.day.localeCompare(b.day))};

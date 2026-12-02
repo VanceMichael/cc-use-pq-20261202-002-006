@@ -19,9 +19,11 @@ import {recordInspection, releaseLot} from './plant/clearance.js';
 import {deviationDesk, deviationView, reportDeviation, reviewRemedy, submitRemedy} from './plant/deviations.js';
 import {addReceiver, receiverDirectory, suspendReceiver} from './market/receivers.js';
 import {cancelDispatch, dispatchStock, dispatchView, fileRecovery, signDispatch, stock} from './market/dispatch.js';
+import {authorizeRoute, cancelForwarding, confirmReturn, forwardStock, forwardingView,
+  recordLateStatement, resolveShortage, reviseRoute, routeDirectory, signForwarding} from './market/forwarding.js';
 import {liftHold, placeHold} from './market/holds.js';
-import {closeRecall, confirmContainment, raiseRecall, recallQueue, recallView} from './market/recall.js';
-import {activity, agreementCapacity, caseDesk, publicLot, traceLot} from './market/trace.js';
+import {closeRecall, confirmCenterContainment, confirmContainment, raiseRecall, recallQueue, recallView} from './market/recall.js';
+import {activity, agreementCapacity, caseDesk, chainLot, publicLot, traceLot} from './market/trace.js';
 
 const routes: Routes = {
   commands: {
@@ -49,14 +51,23 @@ const routes: Routes = {
     'review-remedy': reviewRemedy,
     'add-receiver': addReceiver,
     'suspend-receiver': suspendReceiver,
+    'authorize-route': authorizeRoute,
+    'revise-route': reviseRoute,
     'dispatch': dispatchStock,
     'sign-dispatch': signDispatch,
     'cancel-dispatch': cancelDispatch,
+    'forward-stock': forwardStock,
+    'sign-forwarding': signForwarding,
+    'cancel-forwarding': cancelForwarding,
+    'record-late-statement': recordLateStatement,
+    'confirm-return': confirmReturn,
+    'resolve-shortage': resolveShortage,
     'file-recovery': fileRecovery,
     'hold-stock': (tx, body) => placeHold(tx, body, lot => stock(tx, lot).shippable),
     'lift-hold': liftHold,
     'raise-recall': raiseRecall,
     'confirm-containment': confirmContainment,
+    'confirm-center-containment': confirmCenterContainment,
     'close-recall': closeRecall,
   },
   queries: {
@@ -74,7 +85,10 @@ const routes: Routes = {
     deviation: (view, actor, key) => deviationView(view, actor, id({key}, 'key')),
     deviations: (view, actor) => deviationDesk(view, actor),
     receivers: (view, actor) => receiverDirectory(view, actor),
+    routes: (view, actor) => routeDirectory(view, actor),
     dispatch: (view, actor, key) => dispatchView(view, actor, id({key}, 'key')),
+    forwarding: (view, actor, key) => forwardingView(view, actor, id({key}, 'key')),
+    'lot-chain': (view, actor, key) => chainLot(view, actor, id({key}, 'key')),
     recall: (view, actor, key) => recallView(view, actor, id({key}, 'key')),
     recalls: (view, actor) => recallQueue(view, actor),
     activity: (view, actor, _, params) => activity(view, actor, params.get('from'), params.get('until')),
@@ -86,7 +100,9 @@ const routes: Routes = {
         row => row.kind.startsWith('lot.') || row.kind.startsWith('stock.') ||
           row.kind.startsWith('deviation.') ||
           ['distribution.dispatched', 'distribution.receipt-confirmed',
-            'distribution.allocation-reverted', 'distribution.recovered'].includes(row.kind),
+            'distribution.allocation-reverted', 'distribution.recovered',
+            'forwarding.dispatched', 'forwarding.receipt-confirmed', 'forwarding.returned',
+            'forwarding.recovered', 'forwarding.shortage-resolved'].includes(row.kind),
       );
       const shown = events.slice(0, limit);
       return {events:shown,next:events.length>limit?shown.at(-1)?.sequence:null};

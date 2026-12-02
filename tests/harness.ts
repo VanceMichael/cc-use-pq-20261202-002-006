@@ -19,6 +19,9 @@ const directory = {
   lab: {org:'mill',role:'lab'},
   warehouse: {org:'mill',role:'warehouse'},
   recipient: {org:'market',role:'warehouse'},
+  center: {org:'hub',role:'warehouse'},
+  shopA: {org:'shop-a',role:'warehouse'},
+  shopB: {org:'shop-b',role:'warehouse'},
   north: {org:'north-county',role:'regulator'},
   south: {org:'south-county',role:'regulator'},
   outside: {org:'other-brand',role:'brand'},
@@ -214,3 +217,56 @@ export interface LotTrace {
 }
 
 export const lotTrace=(h:Bench,key='L1')=>h.get<LotTrace>('/desk/lot/'+key,'brand');
+
+// ---- 配送中心转发 / 拒收改送 测试辅助 ----
+
+export interface RouteSeed {
+  centerReceiver: string;
+  shopA: string;
+  shopB: string;
+  route: string;
+}
+
+/** 登记中心与两家门店接收方，并由品牌方核定中心可送的门店范围。 */
+export async function centerNetwork(h:Bench, allowed = ['RA','RB']):Promise<RouteSeed> {
+  await h.command('brand','add-receiver',{
+    receiver:'RH',destination:'hub',code:'hub-01',channel:'distribution',
+    address:'配送中心月台',contact:'中心调度',
+  });
+  await h.command('brand','add-receiver',{
+    receiver:'RA',destination:'shop-a',code:'shop-01',channel:'shop',
+    address:'一号门店收货口',contact:'甲店收货组',
+  });
+  await h.command('brand','add-receiver',{
+    receiver:'RB',destination:'shop-b',code:'shop-02',channel:'shop',
+    address:'二号门店收货口',contact:'乙店收货组',
+  });
+  await h.command('brand','authorize-route',{
+    route:'RT1',center:'hub',allowed:allowed.map(receiver=>({receiver})),
+  });
+  return {centerReceiver:'hub',shopA:'RA',shopB:'RB',route:'RT1'};
+}
+
+/** 工厂把货发到中心并由中心整单签收。 */
+export async function deliverToCenter(h:Bench, lot:Lot, qty:number, key='DC') {
+  const load = await h.command<Dispatch>('warehouse','dispatch',{
+    dispatch:key,docket:'docket-'+key,receiver:'RH',lines:[{lot:lot.id,qty,version:lot.revision}],
+  });
+  const ack = await h.command<Dispatch>('center','sign-dispatch',{
+    dispatch:load.id,version:load.revision,signedAt:h.at(),code:'receipt-'+key,
+    lines:[{lot:lot.id,received:qty,refused:0}],
+  });
+  return {load, ack};
+}
+
+export const forwardBody = (lot:Lot, qty:number, receiver:string, key:string, returnRef?:string) => ({
+  forwarding:key,docket:'fwd-'+key,center:'hub',receiver,
+  lines:[{lot:lot.id,qty,...(returnRef?{returnRef}:{})}],
+});
+
+export const forwardReceiptBody = (h:Bench, forwarding:{id:string;revision:number}, lot:Lot,
+  received:number, refused:number, site='一号门店收货口') => ({
+  forwarding:forwarding.id,version:forwarding.revision,signedAt:h.at(),
+  code:'fwd-receipt-'+forwarding.id,site,
+  lines:[{lot:lot.id,received,refused}],
+});

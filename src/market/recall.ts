@@ -5,7 +5,8 @@ import {fail,id,integer,text,version} from '../core/input.js';
 import type {Instant,Json} from '../core/input.js';
 import {agreementParties} from '../commission/agreement.js';
 import type {Lot} from '../plant/lots.js';
-import {exposure,recoveryFor,stock} from './dispatch.js';
+import {stock} from './dispatch.js';
+import {lotChain,chainCustodians} from './chain.js';
 import {inScope,readScope} from './recallScope.js';
 import type {Recall} from './recallScope.js';
 
@@ -13,6 +14,17 @@ interface Containment extends Entity {
   recall: string;
   lot: string;
   plant: string;
+  confirmedAt: Instant;
+  units: number;
+  manifest: string;
+  operator: string;
+}
+
+/** 配送中心对召回时仍在库、尚未发出实物的现场清点隔离。 */
+interface CenterContainment extends Entity {
+  recall: string;
+  lot: string;
+  center: string;
   confirmedAt: Instant;
   units: number;
   manifest: string;
@@ -66,19 +78,81 @@ export function confirmContainment(tx: Unit, body: Json): Containment {
   return proof;
 }
 
-function lotProgress(view:View,recall:Recall,lot:Lot) {
+/**
+ * 召回在下段已发出、签收未回时到达：中心对自己仍掌握、尚未发出的在库份额清点隔离。
+ * 数量必须等于该中心当前在库量，停发后续份额并以这一份凭据结案。
+ */
+export function confirmCenterContainment(tx: Unit, body: Json): CenterContainment {
+  const recall=tx.require<Recall>('recall',id(body,'recall'));
+  const lot=tx.require<Lot>('lot',id(body,'lot'));
+  role(tx.actor,'warehouse');
+  const center=id(body,'center');
+  member(tx.actor,center);
+  if (recall.status!=='active'||!inScope(recall,lot)||lot.brand!==recall.brand) {
+    fail('not_in_recall','批次不在当前召回范围');
+  }
+  const onHand=Math.max(0,lotChain(tx,lot.id).centerBalances.get(center)??0);
+  const units=integer(body,'units',0,lot.produced);
+  if (units!==onHand) {
+    fail('containment_quantity','中心清点必须核对本中心当前在库的全部数量');
+  }
+  const manifest=id(body,'manifest');
+  if (tx.all<CenterContainment>('centerContainment')
+    .some(item=>item.recall===recall.id&&item.lot===lot.id&&item.center===center)) {
+    fail('containment_exists','该中心本批次的隔离清点已登记');
+  }
+  const proof=tx.insert<CenterContainment>('centerContainment',{
+    id:id(body,'containment'),revision:1,recall:recall.id,lot:lot.id,center,
+    confirmedAt:tx.at,units,manifest,operator:tx.actor.id,
+  });
+  tx.audit({kind:'recall.center-containment-confirmed',subject:recall.id,
+    orgs:[lot.brand,lot.plant,center],detail:{lot:lot.id,center,evidence:proof.id,units}});
+  return proof;
+}
+
+function lotProgress(view:View,recall:Recall,lot:Lot,visibleTo?:string) {
   const expected=factoryUnits(view,lot);
   const containment=view.all<Containment>('containment')
     .filter(row=>row.recall===recall.id&&row.lot===lot.id)
     .filter(row=>row.units===expected);
-  const destinations=exposure(view,lot.id).map(row=>{
-    const entries=recoveryFor(view,row.dispatch,lot.id);
-    const resolved=entries.reduce((sum,item)=>sum+item.units,0);
-    return {...row,resolved,outstanding:row.sent-resolved,receiptIds:entries.map(item=>item.id)};
+  const centerContainment=view.all<CenterContainment>('centerContainment')
+    .filter(row=>row.recall===recall.id&&row.lot===lot.id);
+  const containedCenters=new Map(centerContainment.map(row=>[row.center,row.units]));
+  const chain=lotChain(view,lot.id);
+  // 每个保管人一段：待处置数量必须清零（处置凭据、隔离清点或核定短缺核销）。
+  const custodians=[...chain.buckets.values()]
+    .filter(bucket=>!visibleTo||bucket.org===visibleTo)
+    .map(bucket=>{
+    let contained=0;
+    if(bucket.org===lot.plant) {
+      // 工厂现场清点覆盖工厂未发出在库桶。
+      contained=containment.length?Math.min(bucket.gross,expected):0;
+    } else {
+      // 中心隔离清点只能覆盖该中心当前在库（未发出）的部分。
+      const onHand=Math.max(0,chain.centerBalances.get(bucket.org)??0);
+      contained=Math.min(containedCenters.get(bucket.org)??0,onHand);
+    }
+    return {
+      org:bucket.org,gross:bucket.gross,recovered:bucket.recovered,
+      losses:bucket.losses,located:bucket.located,contained,
+      outstanding:Math.max(0,bucket.outstanding-contained),
+    };
   });
+  const legs=chain.legs
+    .filter(leg=>!visibleTo||leg.shipper===visibleTo||leg.destination===visibleTo)
+    .map(leg=>({
+    leg:leg.leg,kind:leg.kind,shipper:leg.shipper,destination:leg.destination,active:leg.active,
+    lines:leg.lines.filter(line=>line.lot===lot.id),
+  }));
+  const plantAccounted=containment.length>0;
+  const custodyAccounted=custodians.every(bucket=>bucket.outstanding===0);
   return {
-    lot:lot.id,plant:lot.plant,expectedAtPlant:expected,containment,
-    destinations,accountedFor:containment.length>0&&destinations.every(row=>row.outstanding===0),
+    lot:lot.id,plant:lot.plant,expectedAtPlant:expected,
+    containment:visibleTo&&visibleTo!==lot.plant?[]:containment,
+    centerContainment:visibleTo?centerContainment.filter(row=>row.center===visibleTo):centerContainment,
+    custodians,legs,
+    pendingShorts:chain.pendingShorts.filter(row=>!visibleTo||row.custodian===visibleTo),
+    accountedFor:plantAccounted&&custodyAccounted,
   };
 }
 
@@ -110,12 +184,17 @@ export function recallView(view:View,actor:Actor,recallId:string) {
     member(actor,item.brand);
     return {recall:item,progress:rows.map(row=>lotProgress(view,item,row))};
   }
-  const local=rows.filter(row=>row.plant===actor.org);
+  // 工厂库房只看本厂批次；配送中心/门店看自己作为运输段保管人的批次。
+  const local=rows.filter(row=>actor.role==='plant'
+    ? row.plant===actor.org
+    : chainCustodians(view,row.id).includes(actor.org));
   if(!local.length) {
     fail('not_found','记录不存在',404);
   }
   const {id,reason,raisedAt,status}=item;
-  return {recall:{id,reason,raisedAt,status},progress:local.map(row=>lotProgress(view,item,row))};
+  const visibleTo=actor.role==='plant'?undefined:actor.org;
+  return {recall:{id,reason,raisedAt,status},
+    progress:local.map(row=>lotProgress(view,item,row,visibleTo))};
 }
 
 export function recallQueue(view:View,actor:Actor) {
@@ -124,11 +203,21 @@ export function recallQueue(view:View,actor:Actor) {
     if(item.status!=='active') {
       return [];
     }
-    const rows=affected(view,item).filter(row=>actor.role==='brand'?row.brand===actor.org:row.plant===actor.org);
+    const rows=affected(view,item).filter(row=>{
+      if(actor.role==='brand') {
+        return row.brand===actor.org;
+      }
+      if(actor.role==='plant') {
+        return row.plant===actor.org;
+      }
+      return chainCustodians(view,row.id).includes(actor.org);
+    });
     if(!rows.length) {
       return [];
     }
-    const pending=rows.map(row=>lotProgress(view,item,row)).filter(row=>!row.accountedFor);
+    const visibleTo=actor.role==='warehouse'?actor.org:undefined;
+    const pending=rows.map(row=>lotProgress(view,item,row,visibleTo))
+      .filter(row=>!row.accountedFor);
     return [{id:item.id,raisedAt:item.raisedAt,reason:item.reason,lots:rows.length,unresolved:pending.length}];
   }).sort((a,b)=>a.raisedAt.localeCompare(b.raisedAt)||a.id.localeCompare(b.id));
 }
